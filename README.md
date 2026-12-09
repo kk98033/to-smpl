@@ -1,5 +1,8 @@
 # SMPL 0901 Live Bridge (to-smpl)
 
+只測 SMPL、不要啟動 Pipeline／Dashboard：見 [獨立效能量測](docs/STANDALONE_BENCHMARK.md)。
+此工具顯式使用整合交付版的 `adaptive-v6.1`／`upper-body`，不變更原本 Bridge 預設 profile。
+
 這是一份可獨立放上 GitHub 的「`main_predict` 59 點 3D 關節 → SMPL → Unity」常駐即時轉換服務。它接在 3D 姿態估計管線（`dt-pose`）後面，不負責相機影像 IPC、2D pose 或 DLT；**輸入是已完成 3D 預測的 JSON 串流，原生支援新版 `dt-pose.pose3d/v1` 並向後相容 `factory_59pt_body_hands`；Bridge 平行輸出 Unity `SMV2`（UDP 9095）與原始 59 點 `RSV1`（UDP 9096）二進位封包**。
 
 > 正式預設為 `adaptive-fast`：固定體型後，以 Learnable-SMPLify neural prior、cached/batched Joint IK、0/1/2（連續動作 0/2/4）步短最佳化與區域安全閘門追蹤；原始 Hand21 繼續獨立驅動手指。舊 50-step soft-target 完整保留為 `quality` 回退模式。
