@@ -99,6 +99,7 @@ def main(argv=None):
     parser.add_argument("--report", type=Path, required=True, help="New JSON report; refuses overwrite")
     parser.add_argument("--smpl-dir", type=Path, required=True)
     parser.add_argument("--device", default="cuda", choices=("cuda", "cpu"))
+    parser.add_argument("--solver-profile", default="adaptive-v6.1", choices=("adaptive-v6.1", "adaptive-v7"))
     parser.add_argument("--axis-map", default="x,-y,-z")
     parser.add_argument("--warmup-accepted", type=int, default=10)
     parser.add_argument("--max-records", type=int, default=0, help="0 means all records")
@@ -112,7 +113,10 @@ def main(argv=None):
         parser.error("warmup-accepted and max-records must be nonnegative")
     if not args.input.is_file():
         parser.error("input JSONL does not exist")
-    for name in ("smpl/SMPL_NEUTRAL.pkl", "best_ckpt.pth.tar", "J_regressor_body25.npy"):
+    required_assets = ("smpl/SMPL_NEUTRAL.pkl", "J_regressor_body25.npy")
+    if args.solver_profile != "adaptive-v7":
+        required_assets = (*required_assets, "best_ckpt.pth.tar")
+    for name in required_assets:
         if not (args.smpl_dir/name).is_file():
             parser.error(f"missing model asset: {name}")
     if args.with_mesh and not (args.smpl_dir/"smplx/SMPLX_NEUTRAL.npz").is_file():
@@ -128,7 +132,7 @@ def main(argv=None):
         parser.error("CUDA is unavailable")
     sync = (lambda: torch.cuda.synchronize()) if args.device == "cuda" else (lambda: None)
     options = ["smpl-benchmark", "--smpl-dir", str(args.smpl_dir), "--device", args.device,
-               "--solver-profile", "adaptive-v6.1", "--fit-profile", "upper-body",
+               "--solver-profile", args.solver_profile, "--fit-profile", "upper-body",
                "--axis-map", args.axis_map, "--calibration-frames", "30",
                "--missing-joint-hold-frames", "3", "--iterations", "50",
                "--adaptive-seed-iterations", "50", "--learnable-source", str(args.learnable_source),
@@ -167,7 +171,7 @@ def main(argv=None):
             hasher.update(chunk)
     digest = hasher.hexdigest()
     result.update(initialization_s=initialization_s, input_sha256=digest,
-        profile="adaptive-v6.1", fit_profile="upper-body", axis_map=args.axis_map,
+        profile=args.solver_profile, fit_profile="upper-body", axis_map=args.axis_map,
         seed=args.seed, with_mesh=args.with_mesh,
         device=args.device, gpu=torch.cuda.get_device_name(0) if args.device == "cuda" else None,
         python=sys.version, torch_version=torch.__version__, cuda_version=torch.version.cuda,

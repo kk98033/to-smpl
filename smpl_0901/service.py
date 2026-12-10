@@ -712,6 +712,27 @@ class Smpl0901Bridge:
         elif args.solver_profile == "adaptive-v6.1":
             from .pkssm_v61 import OrientationAnatomyStateEstimator
             self.v6_input_adapter = OrientationAnatomyStateEstimator()
+        elif args.solver_profile == "adaptive-v7":
+            from .adaptive_v7 import SubjectChangeMonitor, V7OrientationEstimator
+            self.v6_input_adapter = V7OrientationEstimator()
+            self.subject_monitor = SubjectChangeMonitor(
+                absent_seconds=float(getattr(args, "recalibrate_after_absent_s", 5.0)),
+                reentry_ratio=float(getattr(args, "recalibrate_reentry_ratio", 0.08)),
+                drift_ratio=float(getattr(args, "recalibrate_drift_ratio", 0.14)),
+                drift_frames=int(getattr(args, "recalibrate_drift_frames", 45)),
+            )
+        else:
+            self.subject_monitor = None
+        if not hasattr(self, "subject_monitor"):
+            self.subject_monitor = None
+        self._v7_seed_tracker = None
+        self.recalibration_count = 0
+        self.last_subject_change_reason: str | None = None
+        self.async_mesh_worker = None
+        self._mesh_faces_list = None
+        self._mesh_face_joints_list = None
+        self._smplx_faces_list = None
+        self._smplx_face_joints_list = None
         self.neural_prior = None
         if args.solver_profile in ("adaptive-fast", "adaptive-v6", "adaptive-v6.1"):
             from .learnable_prior import LearnableSmplifyPrior
@@ -756,6 +777,8 @@ class Smpl0901Bridge:
             self.mesh_face_joints = np.argmax(
                 compact_weights[compact_faces].mean(axis=1), axis=1
             ).astype(np.int32)
+            self._mesh_faces_list = self.mesh_faces.tolist()
+            self._mesh_face_joints_list = self.mesh_face_joints.tolist()
         self.smplx_preview = None
         self.last_smplx_record: dict[str, object] | None = None
         self.smplx_vertex_indices_torch = None
@@ -763,12 +786,18 @@ class Smpl0901Bridge:
         self.smplx_face_joints: np.ndarray | None = None
         self.smplx_topology: str | None = None
         if args.smplx_preview_json is not None:
-            from .smplx_preview import SmplXPreview
-
-            self.smplx_preview = SmplXPreview(
-                args.smplx_model, self.device, beta_scale=args.smplx_beta_scale,
-                surface_retarget=args.smplx_surface_retarget,
-            )
+            if args.solver_profile == "adaptive-v7":
+                from .v7_smplx import V7SmplXPreview
+                self.smplx_preview = V7SmplXPreview(
+                    args.smplx_model, self.device,
+                    surface_retarget=args.smplx_surface_retarget,
+                )
+            else:
+                from .smplx_preview import SmplXPreview
+                self.smplx_preview = SmplXPreview(
+                    args.smplx_model, self.device, beta_scale=args.smplx_beta_scale,
+                    surface_retarget=args.smplx_surface_retarget,
+                )
             full_weights = self.smplx_preview.model.lbs_weights.detach().cpu().numpy()
             full_faces = self.smplx_preview.faces
             hand_influence = (
@@ -800,8 +829,45 @@ class Smpl0901Bridge:
             self.smplx_face_joints = np.argmax(
                 compact_weights[compact_faces].mean(axis=1), axis=1
             ).astype(np.int32)
+            self._smplx_faces_list = self.smplx_faces.tolist()
+            self._smplx_face_joints_list = self.smplx_face_joints.tolist()
+
+        async_hz = float(getattr(args, "async_mesh_hz", 0.0))
+        if (
+            args.solver_profile == "adaptive-v7"
+            and async_hz > 0.0
+            and (args.mesh_preview_json is not None or args.smplx_preview_json is not None)
+        ):
+            from .v7_smplx import AsyncMeshPreviewProcess
+            self.async_mesh_worker = AsyncMeshPreviewProcess(
+                sys_paths=list(sys.path),
+                smpl_dir=str(args.smpl_dir),
+                smplx_model=str(args.smplx_model) if args.smplx_model else None,
+                smpl_mesh_path=str(args.mesh_preview_json) if args.mesh_preview_json else None,
+                smpl_faces=self.mesh_faces,
+                smpl_face_joints=self.mesh_face_joints,
+                smpl_vidx=self.mesh_vertex_indices,
+                smplx_mesh_path=str(args.smplx_preview_json) if args.smplx_preview_json else None,
+                smplx_faces=self.smplx_faces,
+                smplx_face_joints=self.smplx_face_joints,
+                smplx_vidx=(
+                    self.smplx_vertex_indices_torch.detach().cpu().numpy()
+                    if self.smplx_vertex_indices_torch is not None else None
+                ),
+                smplx_topology=self.smplx_topology or "",
+                surface_retarget=str(args.smplx_surface_retarget),
+                fit_profile=args.fit_profile,
+                max_hz=async_hz,
+            )
+            # Detach sync generation so main 30 FPS solver never stalls
+            self.mesh_faces = None
+            self.mesh_vertex_indices_torch = None
+            self.smplx_preview = None
+            self.smplx_faces = None
 
     def close(self) -> None:
+        if self.async_mesh_worker is not None:
+            self.async_mesh_worker.close()
         if self.packet_recorder is not None:
             self.packet_recorder.close()
         self.sock.close()
@@ -841,7 +907,7 @@ class Smpl0901Bridge:
             )
         self.last_input_ptp_ns = current
 
-    def _calibrate(self) -> None:
+    def _calibrate(self, timestamp_ns: int | None = None) -> None:
         from .fixed_betas_fitter import estimate_fixed_betas
 
         target = self.torch.tensor(np.stack(self.calibration), dtype=self.torch.float32, device=self.device)
@@ -852,14 +918,39 @@ class Smpl0901Bridge:
             beta_limit=self.args.beta_limit,
         )
         print(f"[bridge] calibration complete; fixed betas={self.fixed_betas.cpu().numpy().round(3).tolist()}")
+        if self.args.solver_profile == "adaptive-v7":
+            from .adaptive_v7 import AdaptiveV7Tracker
+            self._v7_seed_tracker = AdaptiveV7Tracker(
+                self.smpl_layer, self.regressor, self.fixed_betas,
+                compute_vertices=bool(self.mesh_faces is not None),
+            )
+            if self.subject_monitor is not None:
+                self.subject_monitor.set_baseline(self.calibration, timestamp_ns=timestamp_ns)
+            if self.smplx_preview is not None and hasattr(self.smplx_preview, "calibrate_from_body25"):
+                self.smplx_preview.calibrate_from_body25(self.calibration)
+            if self.async_mesh_worker is not None:
+                self.async_mesh_worker.calibrate(self.calibration)
 
     def _initialize_adaptive_tracker(
         self, target_np: np.ndarray, timestamp_ns: int, result, pred_smpl24: np.ndarray
     ) -> None:
         if (
-            self.args.solver_profile not in ("adaptive-fast", "adaptive-v6", "adaptive-v6.1")
+            self.args.solver_profile not in ("adaptive-fast", "adaptive-v6", "adaptive-v6.1", "adaptive-v7")
             or self.adaptive_tracker is not None
         ):
+            return
+        if self.args.solver_profile == "adaptive-v7":
+            if self._v7_seed_tracker is None:
+                from .adaptive_v7 import AdaptiveV7Tracker
+                self._v7_seed_tracker = AdaptiveV7Tracker(
+                    self.smpl_layer, self.regressor, self.fixed_betas,
+                    compute_vertices=bool(self.mesh_faces is not None),
+                )
+            self.adaptive_tracker = self._v7_seed_tracker
+            self.adaptive_tracker.initialize(
+                target_np, timestamp_ns, result.root_orient,
+                result.body_pose, result.translation, pred_smpl24,
+            )
             return
         if self.args.solver_profile in ("adaptive-v6", "adaptive-v6.1"):
             from .adaptive_tracker_v6 import AdaptiveV6Tracker as TrackerClass
@@ -890,7 +981,7 @@ class Smpl0901Bridge:
         imputed_factory59_joints: tuple[int, ...] = ()
         stale_factory59_joints: tuple[int, ...] = ()
         rejected_outlier_factory59_joints: tuple[int, ...] = ()
-        if self.args.solver_profile in ("adaptive-v6", "adaptive-v6.1"):
+        if self.args.solver_profile in ("adaptive-v6", "adaptive-v6.1", "adaptive-v7"):
             completed = self.v6_input_adapter.update(
                 frame.joints, frame.confidence, frame.ptp_epoch_ns
             )
@@ -899,7 +990,7 @@ class Smpl0901Bridge:
             imputed_factory59_joints = completed.predicted
             stale_factory59_joints = completed.stale
             rejected_outlier_factory59_joints = completed.rejected_outliers
-            if self.args.solver_profile == "adaptive-v6.1":
+            if self.args.solver_profile in ("adaptive-v6.1", "adaptive-v7"):
                 self.last_v61_input_metadata = {
                     "ready": bool(completed.ready),
                     "stable_streak": int(completed.stable_streak),
@@ -909,6 +1000,8 @@ class Smpl0901Bridge:
                     "shoulder_jump_deg": completed.shoulder_jump_deg,
                 }
                 if not completed.ready:
+                    if self.subject_monitor is not None:
+                        self.subject_monitor.observe_missing(frame.ptp_epoch_ns)
                     raise CalibrationPending(
                         "V6.1 waiting for stable orientation/anatomy: "
                         f"{completed.stable_streak}/{self.v6_input_adapter.stable_frames}"
@@ -932,6 +1025,8 @@ class Smpl0901Bridge:
             if body25_conf[index] < self.args.min_confidence
         ] if self.args.solver_profile == "quality" else []
         if missing_body25 or low_confidence_body25:
+            if self.subject_monitor is not None:
+                self.subject_monitor.observe_missing(frame.ptp_epoch_ns)
             raise ValueError(
                 f"{self.args.fit_profile} input rejected: "
                 f"missing Body25 joints={missing_body25}, "
@@ -944,17 +1039,46 @@ class Smpl0901Bridge:
             self.pelvis_anchor = pelvis_world.copy()
         anchored_root = pelvis_world - self.pelvis_anchor
         target_np = body25 - pelvis_world
+
+        # Automatic factory worker-swap body recalibration (adaptive-v7)
+        if self.fixed_betas is not None and self.subject_monitor is not None:
+            recal_reason, seed_frames = self.subject_monitor.observe_valid(
+                target_np, frame.ptp_epoch_ns
+            )
+            if recal_reason is not None:
+                self.recalibration_count += 1
+                self.last_subject_change_reason = recal_reason
+                print(
+                    f"[bridge] subject change detected ({recal_reason}); "
+                    f"recalibrating SMPL/SMPL-X body shape (#{self.recalibration_count})",
+                    flush=True,
+                )
+                self.prev_root = None
+                self.prev_body = None
+                self.prev_translation = None
+                self.previous_prediction = None
+                self.adaptive_tracker = None
+                self._v7_seed_tracker = None
+                self.consecutive_unsafe = 0
+                self.pelvis_anchor = pelvis_world.copy()
+                anchored_root = pelvis_world - self.pelvis_anchor
+                self.calibration = list(seed_frames[-self.args.calibration_frames:])
+                if len(self.calibration) >= self.args.calibration_frames:
+                    self._calibrate(timestamp_ns=frame.ptp_epoch_ns)
+                else:
+                    self.fixed_betas = None
+                    raise CalibrationPending(
+                        f"recalibrating new subject {len(self.calibration)}/{self.args.calibration_frames}"
+                    )
+
         if self.fixed_betas is None:
             self.calibration.append(target_np)
             if len(self.calibration) < self.args.calibration_frames:
                 raise CalibrationPending(
                     f"calibrating {len(self.calibration)}/{self.args.calibration_frames}"
                 )
-            self._calibrate()
+            self._calibrate(timestamp_ns=frame.ptp_epoch_ns)
 
-        target = self.torch.tensor(
-            target_np[None], dtype=self.torch.float32, device=self.device
-        )
         previous_root_np = (
             None if self.prev_root is None
             else self.prev_root.detach().cpu().numpy().reshape(3)
@@ -964,13 +1088,34 @@ class Smpl0901Bridge:
             else self.prev_body.detach().cpu().numpy().reshape(23, 3)
         )
         self.last_adaptive_metadata = None
-        if self.args.solver_profile in ("adaptive-fast", "adaptive-v6", "adaptive-v6.1") and self.prev_root is not None:
+        if self.args.solver_profile == "adaptive-v7":
+            if self.prev_root is not None and self.adaptive_tracker is not None:
+                result, self.last_adaptive_metadata = self.adaptive_tracker.step(
+                    target_np, body25_conf, frame.ptp_epoch_ns,
+                    self.prev_root, self.prev_body, self.prev_translation,
+                    self.previous_prediction,
+                    left_hand=left_hand, right_hand=right_hand,
+                )
+            else:
+                if self._v7_seed_tracker is None:
+                    from .adaptive_v7 import AdaptiveV7Tracker
+                    self._v7_seed_tracker = AdaptiveV7Tracker(
+                        self.smpl_layer, self.regressor, self.fixed_betas,
+                        compute_vertices=bool(self.mesh_faces is not None),
+                    )
+                result = self._v7_seed_tracker.solve_seed_analytical(
+                    target_np, left_hand=left_hand, right_hand=right_hand
+                )
+        elif self.args.solver_profile in ("adaptive-fast", "adaptive-v6", "adaptive-v6.1") and self.prev_root is not None:
             result, self.last_adaptive_metadata = self.adaptive_tracker.step(
                 target_np, body25_conf, frame.ptp_epoch_ns,
                 self.prev_root, self.prev_body, self.prev_translation,
                 self.previous_prediction,
             )
         else:
+            target = self.torch.tensor(
+                target_np[None], dtype=self.torch.float32, device=self.device
+            )
             if self.prev_root is None:
                 root_np = analytical_root_seed(target_np)
                 init_root = self.torch.tensor(
@@ -1005,9 +1150,15 @@ class Smpl0901Bridge:
         pose = np.zeros(156, dtype=np.float32)
         root = result.root_orient[0].cpu().numpy()
         body = result.body_pose[0].reshape(23, 3).cpu().numpy()
-        pose_diagnostics = pose_rotation_diagnostics(
-            root, body, self.rest_joints, previous_root_np, previous_body_np
-        )
+        if self.args.solver_profile == "adaptive-v7":
+            from .adaptive_v7 import fast_pose_diagnostics
+            pose_diagnostics = fast_pose_diagnostics(
+                root, body, self.rest_joints, previous_root_np, previous_body_np
+            )
+        else:
+            pose_diagnostics = pose_rotation_diagnostics(
+                root, body, self.rest_joints, previous_root_np, previous_body_np
+            )
         pose[:3] = root
         pose[3:66] = body[:21].reshape(-1)
 
@@ -1045,7 +1196,7 @@ class Smpl0901Bridge:
             max_facing_mismatch_deg=self.args.max_facing_mismatch_deg,
         )
         if (
-            self.args.solver_profile in ("adaptive-v6", "adaptive-v6.1")
+            self.args.solver_profile in ("adaptive-v6", "adaptive-v6.1", "adaptive-v7")
             and self.last_adaptive_metadata is not None
         ):
             # V6 already gates torso and both arms independently. A bad arm
@@ -1157,6 +1308,12 @@ class Smpl0901Bridge:
                 }
             ),
             "v61_input": self.last_v61_input_metadata,
+            "v7_subject_monitor": (
+                None if self.subject_monitor is None else {
+                    "recalibration_count": int(self.recalibration_count),
+                    "last_reason": self.last_subject_change_reason,
+                }
+            ),
         }
         if self.mesh_vertex_indices_torch is not None and self.mesh_faces is not None:
             preview_vertices = (
@@ -1175,20 +1332,33 @@ class Smpl0901Bridge:
                 "fit_profile": self.args.fit_profile,
                 "source_vertex_count": int(result.pred_vertices.shape[1]),
                 "vertices": _json_points(preview_vertices),
-                "faces": self.mesh_faces.tolist(),
-                "face_joint": self.mesh_face_joints.tolist(),
+                "faces": self._mesh_faces_list if self._mesh_faces_list is not None else self.mesh_faces.tolist(),
+                "face_joint": self._mesh_face_joints_list if self._mesh_face_joints_list is not None else self.mesh_face_joints.tolist(),
             }
         if self.smplx_preview is not None and self.smplx_faces is not None:
-            smplx = self.smplx_preview.forward(
-                root,
-                body,
-                self.fixed_betas,
-                pred_smpl24,
-                left_hand,
-                frame.confidence[17:38],
-                right_hand,
-                frame.confidence[38:59],
-            )
+            if self.args.solver_profile == "adaptive-v7":
+                smplx = self.smplx_preview.forward(
+                    root,
+                    body,
+                    self.fixed_betas,
+                    pred_smpl24,
+                    left_hand,
+                    frame.confidence[17:38],
+                    right_hand,
+                    frame.confidence[38:59],
+                    target_body25=target_np,
+                )
+            else:
+                smplx = self.smplx_preview.forward(
+                    root,
+                    body,
+                    self.fixed_betas,
+                    pred_smpl24,
+                    left_hand,
+                    frame.confidence[17:38],
+                    right_hand,
+                    frame.confidence[38:59],
+                )
             preview_vertices = (
                 smplx.vertices[0]
                 .index_select(0, self.smplx_vertex_indices_torch)
@@ -1211,12 +1381,12 @@ class Smpl0901Bridge:
                     smplx.joints[0, :22].detach().cpu().numpy()
                 ),
                 "vertices": _json_points(preview_vertices),
-                "faces": self.smplx_faces.tolist(),
-                "face_joint": self.smplx_face_joints.tolist(),
+                "faces": self._smplx_faces_list if self._smplx_faces_list is not None else self.smplx_faces.tolist(),
+                "face_joint": self._smplx_face_joints_list if self._smplx_face_joints_list is not None else self.smplx_face_joints.tolist(),
             }
         if (
             safety_reasons
-            and self.args.solver_profile in ("adaptive-v6", "adaptive-v6.1")
+            and self.args.solver_profile in ("adaptive-v6", "adaptive-v6.1", "adaptive-v7")
             and self.adaptive_tracker is None
         ):
             # Bootstrap V6 internal state even when the seed is not safe enough
@@ -1271,6 +1441,22 @@ class Smpl0901Bridge:
         self.prev_body = result.body_pose.detach()
         self.prev_translation = result.translation.detach()
         self.previous_prediction = result.pred_body25[0].detach().cpu().numpy()
+        if self.async_mesh_worker is not None:
+            self.async_mesh_worker.submit({
+                "frame": int(frame.frame_id),
+                "timestamp_ns": int(frame.ptp_epoch_ns),
+                "accepted": True,
+                "root": root.copy(),
+                "body": body.copy(),
+                "translation": result.translation[0].detach().cpu().numpy().reshape(3).copy(),
+                "betas": self.fixed_betas.detach().cpu().numpy().reshape(10).copy(),
+                "pred_smpl24": pred_smpl24.copy(),
+                "target_body25": target_np.copy(),
+                "left_hand": left_hand.copy(),
+                "left_conf": frame.confidence[17:38].copy(),
+                "right_hand": right_hand.copy(),
+                "right_conf": frame.confidence[38:59].copy(),
+            })
         return candidate_packet, residual
 
     def send(self, packet: bytes) -> None:
@@ -1335,10 +1521,32 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--calibration-iterations", type=int, default=100)
     parser.add_argument("--iterations", type=int, default=100)
     parser.add_argument(
-        "--solver-profile", choices=("commercial-generic-ik", "adaptive-fast", "adaptive-v6", "adaptive-v6.1", "quality"),
+        "--solver-profile", choices=("commercial-generic-ik", "adaptive-fast", "adaptive-v6", "adaptive-v6.1", "adaptive-v7", "quality"),
         default="adaptive-fast",
         help=("commercial-generic-ik is asset-independent analytic IK; adaptive-fast is the V5 production tracker; adaptive-v6 adds "
-              "PK-SSM regional completion/gating; adaptive-v6.1 adds startup orientation and anatomy stabilization; quality keeps the legacy optimizer"),
+              "PK-SSM regional completion/gating; adaptive-v6.1 adds startup orientation and anatomy stabilization; "
+              "adaptive-v7 is the pure-CPU analytical SMPL HybrIK solver with zero-GIL async SMPL-X preview and automatic worker-swap recalibration; "
+              "quality keeps the legacy optimizer"),
+    )
+    parser.add_argument(
+        "--async-mesh-hz", type=float, default=0.0,
+        help="adaptive-v7 only: offload SMPL/SMPL-X preview generation and JSON writes to a zero-GIL background process at this max Hz (e.g. 5.0); 0 keeps sync",
+    )
+    parser.add_argument(
+        "--recalibrate-after-absent-s", type=float, default=5.0,
+        help="adaptive-v7 only: after station vacancy >= this many seconds, check body proportions on re-entry and recalibrate if changed; 0 disables",
+    )
+    parser.add_argument(
+        "--recalibrate-reentry-ratio", type=float, default=0.08,
+        help="adaptive-v7 only: relative torso/shoulder change threshold on re-entry to trigger new-worker recalibration",
+    )
+    parser.add_argument(
+        "--recalibrate-drift-ratio", type=float, default=0.14,
+        help="adaptive-v7 only: persistent relative torso-height change threshold for continuous quick worker-swap recalibration; 0 disables",
+    )
+    parser.add_argument(
+        "--recalibrate-drift-frames", type=int, default=45,
+        help="adaptive-v7 only: consecutive clean frames required before continuous proportion drift triggers recalibration",
     )
     parser.add_argument(
         "--learnable-source", type=Path,
