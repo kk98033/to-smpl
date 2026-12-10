@@ -98,8 +98,8 @@ def main(argv=None):
     parser.add_argument("--input", type=Path, required=True, help="Saved pose3d.jsonl; original causal order")
     parser.add_argument("--report", type=Path, required=True, help="New JSON report; refuses overwrite")
     parser.add_argument("--smpl-dir", type=Path, required=True)
-    parser.add_argument("--device", default="cuda", choices=("cuda", "cpu"))
-    parser.add_argument("--solver-profile", default="adaptive-v6.1", choices=("adaptive-v6.1", "adaptive-v7"))
+    parser.add_argument("--device", default="cpu", choices=("cpu", "cuda"))
+    parser.add_argument("--solver-profile", default="adaptive-v7", choices=("adaptive-v7",))
     parser.add_argument("--axis-map", default="x,-y,-z")
     parser.add_argument("--warmup-accepted", type=int, default=10)
     parser.add_argument("--max-records", type=int, default=0, help="0 means all records")
@@ -113,10 +113,7 @@ def main(argv=None):
         parser.error("warmup-accepted and max-records must be nonnegative")
     if not args.input.is_file():
         parser.error("input JSONL does not exist")
-    required_assets = ("smpl/SMPL_NEUTRAL.pkl", "J_regressor_body25.npy")
-    if args.solver_profile != "adaptive-v7":
-        required_assets = (*required_assets, "best_ckpt.pth.tar")
-    for name in required_assets:
+    for name in ("smpl/SMPL_NEUTRAL.pkl", "J_regressor_body25.npy"):
         if not (args.smpl_dir/name).is_file():
             parser.error(f"missing model asset: {name}")
     if args.with_mesh and not (args.smpl_dir/"smplx/SMPLX_NEUTRAL.npz").is_file():

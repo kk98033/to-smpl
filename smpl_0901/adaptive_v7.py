@@ -18,9 +18,36 @@ from . import adaptive_gate as gate_ops
 from . import adaptive_ik as ik
 from . import pkssm_v6 as v6_ops
 from . import pkssm_v61 as _v61
-from .adaptive_tracker_v6 import AdaptiveMetadata, motion_coherence
 from .fixed_betas_fitter import FixedBetasFitResult
 from .frame0_initializer import build_root_candidates
+
+
+@dataclass(frozen=True)
+class AdaptiveMetadata:
+    selected_root: str
+    neural_prior_used: bool
+    motion_coherence: float
+    motion_speed_mps: float
+    refinement_steps: int
+    region_updates: dict[str, bool]
+    region_reasons: dict[str, tuple[str, ...]]
+    region_residual_mm: dict[str, float]
+    region_confidence: dict[str, float]
+
+
+def motion_coherence(history: list[tuple[int, np.ndarray]], indices=ik.UPPER11):
+    if len(history) < 2:
+        return 0.0, 0.0
+    recent = history[-5:]
+    points = np.stack([item[1] for item in recent]).astype(np.float64)
+    points -= points[:, [8]]
+    points = points[:, list(indices)]
+    distance = np.linalg.norm(np.diff(points, axis=0), axis=2)
+    path = distance.sum(axis=0)
+    net = np.linalg.norm(points[-1] - points[0], axis=1)
+    coherence = float(np.mean(net / (path + 1e-8)))
+    seconds = max((recent[-1][0] - recent[0][0]) * 1e-9, 1e-3)
+    return coherence, float(np.mean(path) / seconds)
 
 # Mapping from OpenPose Body25 joint index -> nearest parent SMPL24 joint index
 # for rigid local-offset attachment (exact at neutral pose).

@@ -1,19 +1,11 @@
 # SMPL 0901 Live Bridge (to-smpl)
 
-只測 SMPL、不要啟動 Pipeline／Dashboard：見 [獨立效能量測](docs/STANDALONE_BENCHMARK.md)。
-此工具顯式使用整合交付版的 `adaptive-v6.1`／`upper-body`，不變更原本 Bridge 預設 profile。
+> **正式預設版本：`adaptive-v7`（V7.1 純 CPU 解析式 SMPL HybrIK）** — 詳見 [Adaptive V7 文件](docs/ADAPTIVE_V7.md) 與 [獨立效能量測](docs/STANDALONE_BENCHMARK.md)。
+> - 求解真實 `SMPL_NEUTRAL.pkl`＋校準 10 維 `fixed_betas`＋`J_regressor_body25.npy`，輸出標準 Unity `SMV2`（UDP 9095）與原始骨架 `RSV1`（UDP 9096），**不再依賴 `Learnable-SMPLify` (`best_ckpt.pth.tar`) 或每幀 Adam autograd**。
+> - 穩態純 CPU 執行（0 MiB GPU VRAM、0% 與 MVSP 搶佔 GPU），單獨 SMPL 離線達 **~195 fits/s**（`p50 = 4.66 ms`、`p95 = 4.91 ms`）；搭配 `--async-mesh-hz 5.0` 獨立子程序零 GIL 輸出體型校準版 SMPL-X 含手指預覽，並內建**防 180° 轉身反轉**與**工廠換人自動重校準**。
+> - 舊版 V5 / V6 / V6.1 (`Learnable-SMPLify`) 求解器與 `model_lab/` 實驗目錄皆已歸檔至 `archive/legacy_solvers/` 與 `archive/model_lab/`；另保留 `commercial-generic-ik`（Generic IK 雙橋）與 `quality` 傳統最佳化回退模式。
 
 這是一份可獨立放上 GitHub 的「`main_predict` 59 點 3D 關節 → SMPL → Unity」常駐即時轉換服務。它接在 3D 姿態估計管線（`dt-pose`）後面，不負責相機影像 IPC、2D pose 或 DLT；**輸入是已完成 3D 預測的 JSON 串流，原生支援新版 `dt-pose.pose3d/v1` 並向後相容 `factory_59pt_body_hands`；Bridge 平行輸出 Unity `SMV2`（UDP 9095）與原始 59 點 `RSV1`（UDP 9096）二進位封包**。
-
-> 正式預設為 `adaptive-fast`：固定體型後，以 Learnable-SMPLify neural prior、cached/batched Joint IK、0/1/2（連續動作 0/2/4）步短最佳化與區域安全閘門追蹤；原始 Hand21 繼續獨立驅動手指。舊 50-step soft-target 完整保留為 `quality` 回退模式。
-> `adaptive-v6` 是針對新版 PK-SSM 的可選候選：加入逐關節限速／分區 TTL、短期 constant-velocity 補點、快速手臂 gate，以及 reset 後不傳送但可建立內部 seed 的恢復流程。V5 仍是預設；完成實際即時 Unity A/B 前，V6 必須顯式指定。
-> `adaptive-v6.1` 在 V6 前增加軀幹方向、左右語意與骨長防護，針對 PK-SSM 偶發 180° 翻面；目前同樣是顯式啟用的實驗 profile，不改動正式預設。
-> 對上游偶發的 Body17 非有限值，正式模式預設只以前次有效觀測因果補齊 3 個接收幀，且將補入點信心設為 0；逾時仍沿用安全閘門的 `hold_previous`，Hand21 不補值。可用 `SMPL_MISSING_JOINT_HOLD_FRAMES=0` 關閉。
-
-`adaptive-fast` 的幾何信心不再以單一初始化幀鎖定骨長。前 15 幀使用 causal
-median 建立 reference，之後才進入慢速更新；若 reference 與一段持續穩定的觀測
-長期分歧，會在保守 streak 門檻後 recovery。這可避免第一幀肘／腕遮擋造成單側
-手臂永久 `confidence<0.35`、永遠沿用上一幀的 deadlock。
 
 ---
 

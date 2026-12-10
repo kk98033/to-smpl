@@ -706,13 +706,8 @@ class Smpl0901Bridge:
         )
         self.v6_input_adapter = None
         self.last_v61_input_metadata = None
-        if args.solver_profile == "adaptive-v6":
-            from .pkssm_v6 import RegionalJointStateEstimator
-            self.v6_input_adapter = RegionalJointStateEstimator()
-        elif args.solver_profile == "adaptive-v6.1":
-            from .pkssm_v61 import OrientationAnatomyStateEstimator
-            self.v6_input_adapter = OrientationAnatomyStateEstimator()
-        elif args.solver_profile == "adaptive-v7":
+        self.subject_monitor = None
+        if args.solver_profile == "adaptive-v7":
             from .adaptive_v7 import SubjectChangeMonitor, V7OrientationEstimator
             self.v6_input_adapter = V7OrientationEstimator()
             self.subject_monitor = SubjectChangeMonitor(
@@ -721,10 +716,6 @@ class Smpl0901Bridge:
                 drift_ratio=float(getattr(args, "recalibrate_drift_ratio", 0.14)),
                 drift_frames=int(getattr(args, "recalibrate_drift_frames", 45)),
             )
-        else:
-            self.subject_monitor = None
-        if not hasattr(self, "subject_monitor"):
-            self.subject_monitor = None
         self._v7_seed_tracker = None
         self.recalibration_count = 0
         self.last_subject_change_reason: str | None = None
@@ -734,12 +725,6 @@ class Smpl0901Bridge:
         self._smplx_faces_list = None
         self._smplx_face_joints_list = None
         self.neural_prior = None
-        if args.solver_profile in ("adaptive-fast", "adaptive-v6", "adaptive-v6.1"):
-            from .learnable_prior import LearnableSmplifyPrior
-            self.neural_prior = LearnableSmplifyPrior(
-                args.learnable_source, args.learnable_checkpoint,
-                args.smpl_dir, self.device,
-            )
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.packet_recorder = None
         if args.record_unity_packets is not None:
@@ -934,36 +919,15 @@ class Smpl0901Bridge:
     def _initialize_adaptive_tracker(
         self, target_np: np.ndarray, timestamp_ns: int, result, pred_smpl24: np.ndarray
     ) -> None:
-        if (
-            self.args.solver_profile not in ("adaptive-fast", "adaptive-v6", "adaptive-v6.1", "adaptive-v7")
-            or self.adaptive_tracker is not None
-        ):
+        if self.args.solver_profile != "adaptive-v7" or self.adaptive_tracker is not None:
             return
-        if self.args.solver_profile == "adaptive-v7":
-            if self._v7_seed_tracker is None:
-                from .adaptive_v7 import AdaptiveV7Tracker
-                self._v7_seed_tracker = AdaptiveV7Tracker(
-                    self.smpl_layer, self.regressor, self.fixed_betas,
-                    compute_vertices=bool(self.mesh_faces is not None),
-                )
-            self.adaptive_tracker = self._v7_seed_tracker
-            self.adaptive_tracker.initialize(
-                target_np, timestamp_ns, result.root_orient,
-                result.body_pose, result.translation, pred_smpl24,
+        if self._v7_seed_tracker is None:
+            from .adaptive_v7 import AdaptiveV7Tracker
+            self._v7_seed_tracker = AdaptiveV7Tracker(
+                self.smpl_layer, self.regressor, self.fixed_betas,
+                compute_vertices=bool(self.mesh_faces is not None),
             )
-            return
-        if self.args.solver_profile in ("adaptive-v6", "adaptive-v6.1"):
-            from .adaptive_tracker_v6 import AdaptiveV6Tracker as TrackerClass
-        else:
-            from .adaptive_tracker import AdaptiveFastTracker as TrackerClass
-        self.adaptive_tracker = TrackerClass(
-            self.smpl_layer, self.regressor, self.fixed_betas, self.neural_prior,
-            og_stride=self.args.adaptive_og_stride,
-            coherence_threshold=self.args.adaptive_coherence_threshold,
-            speed_threshold=self.args.adaptive_speed_threshold,
-            medium_steps=self.args.adaptive_medium_steps,
-            high_steps=self.args.adaptive_high_steps,
-        )
+        self.adaptive_tracker = self._v7_seed_tracker
         self.adaptive_tracker.initialize(
             target_np, timestamp_ns, result.root_orient,
             result.body_pose, result.translation, pred_smpl24,
@@ -981,7 +945,7 @@ class Smpl0901Bridge:
         imputed_factory59_joints: tuple[int, ...] = ()
         stale_factory59_joints: tuple[int, ...] = ()
         rejected_outlier_factory59_joints: tuple[int, ...] = ()
-        if self.args.solver_profile in ("adaptive-v6", "adaptive-v6.1", "adaptive-v7"):
+        if self.args.solver_profile == "adaptive-v7":
             completed = self.v6_input_adapter.update(
                 frame.joints, frame.confidence, frame.ptp_epoch_ns
             )
@@ -990,29 +954,21 @@ class Smpl0901Bridge:
             imputed_factory59_joints = completed.predicted
             stale_factory59_joints = completed.stale
             rejected_outlier_factory59_joints = completed.rejected_outliers
-            if self.args.solver_profile in ("adaptive-v6.1", "adaptive-v7"):
-                self.last_v61_input_metadata = {
-                    "ready": bool(completed.ready),
-                    "stable_streak": int(completed.stable_streak),
-                    "corrected_left_right": bool(completed.corrected_left_right),
-                    "rejected_regions": list(completed.rejected_regions),
-                    "orientation_jump_deg": completed.orientation_jump_deg,
-                    "shoulder_jump_deg": completed.shoulder_jump_deg,
-                }
-                if not completed.ready:
-                    if self.subject_monitor is not None:
-                        self.subject_monitor.observe_missing(frame.ptp_epoch_ns)
-                    raise CalibrationPending(
-                        "V6.1 waiting for stable orientation/anatomy: "
-                        f"{completed.stable_streak}/{self.v6_input_adapter.stable_frames}"
-                    )
-        elif (
-            self.args.solver_profile == "adaptive-fast"
-            and self.joint_imputer.max_hold_frames > 0
-        ):
-            input_joints, input_confidence, imputed_factory59_joints = (
-                self.joint_imputer.fill(frame.joints, frame.confidence)
-            )
+            self.last_v61_input_metadata = {
+                "ready": bool(completed.ready),
+                "stable_streak": int(completed.stable_streak),
+                "corrected_left_right": bool(completed.corrected_left_right),
+                "rejected_regions": list(completed.rejected_regions),
+                "orientation_jump_deg": completed.orientation_jump_deg,
+                "shoulder_jump_deg": completed.shoulder_jump_deg,
+            }
+            if not completed.ready:
+                if self.subject_monitor is not None:
+                    self.subject_monitor.observe_missing(frame.ptp_epoch_ns)
+                raise CalibrationPending(
+                    "V7 waiting for stable orientation/anatomy: "
+                    f"{completed.stable_streak}/{self.v6_input_adapter.stable_frames}"
+                )
         body25, left_hand, right_hand = body25_from_factory59(input_joints)
         body25_conf = body25_confidence_from_factory59(input_confidence)
         selected = FIT_PROFILES[self.args.fit_profile]
@@ -1106,12 +1062,6 @@ class Smpl0901Bridge:
                 result = self._v7_seed_tracker.solve_seed_analytical(
                     target_np, left_hand=left_hand, right_hand=right_hand
                 )
-        elif self.args.solver_profile in ("adaptive-fast", "adaptive-v6", "adaptive-v6.1") and self.prev_root is not None:
-            result, self.last_adaptive_metadata = self.adaptive_tracker.step(
-                target_np, body25_conf, frame.ptp_epoch_ns,
-                self.prev_root, self.prev_body, self.prev_translation,
-                self.previous_prediction,
-            )
         else:
             target = self.torch.tensor(
                 target_np[None], dtype=self.torch.float32, device=self.device
@@ -1123,10 +1073,7 @@ class Smpl0901Bridge:
                 )
             else:
                 init_root = self.prev_root
-            iterations = (
-                self.args.adaptive_seed_iterations
-                if self.args.solver_profile in ("adaptive-fast", "adaptive-v6", "adaptive-v6.1") else self.args.iterations
-            )
+            iterations = self.args.iterations
             result = fit_fixed_betas_soft_target(
                 self.smpl_layer, self.regressor, target, self.fixed_betas, init_root,
                 init_body=self.prev_body, init_translation=self.prev_translation,
@@ -1196,7 +1143,7 @@ class Smpl0901Bridge:
             max_facing_mismatch_deg=self.args.max_facing_mismatch_deg,
         )
         if (
-            self.args.solver_profile in ("adaptive-v6", "adaptive-v6.1", "adaptive-v7")
+            self.args.solver_profile == "adaptive-v7"
             and self.last_adaptive_metadata is not None
         ):
             # V6 already gates torso and both arms independently. A bad arm
@@ -1386,7 +1333,7 @@ class Smpl0901Bridge:
             }
         if (
             safety_reasons
-            and self.args.solver_profile in ("adaptive-v6", "adaptive-v6.1", "adaptive-v7")
+            and self.args.solver_profile == "adaptive-v7"
             and self.adaptive_tracker is None
         ):
             # Bootstrap V6 internal state even when the seed is not safe enough
@@ -1521,12 +1468,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--calibration-iterations", type=int, default=100)
     parser.add_argument("--iterations", type=int, default=100)
     parser.add_argument(
-        "--solver-profile", choices=("commercial-generic-ik", "adaptive-fast", "adaptive-v6", "adaptive-v6.1", "adaptive-v7", "quality"),
-        default="adaptive-fast",
-        help=("commercial-generic-ik is asset-independent analytic IK; adaptive-fast is the V5 production tracker; adaptive-v6 adds "
-              "PK-SSM regional completion/gating; adaptive-v6.1 adds startup orientation and anatomy stabilization; "
-              "adaptive-v7 is the pure-CPU analytical SMPL HybrIK solver with zero-GIL async SMPL-X preview and automatic worker-swap recalibration; "
-              "quality keeps the legacy optimizer"),
+        "--solver-profile", choices=("adaptive-v7", "commercial-generic-ik", "quality"),
+        default="adaptive-v7",
+        help=("adaptive-v7 (default, V7.1) is the pure-CPU analytical SMPL HybrIK solver with zero-GIL async SMPL-X preview and automatic worker-swap recalibration; "
+              "commercial-generic-ik is asset-independent analytic IK; quality keeps the legacy optimizer (legacy V5/V6 Learnable-SMPLify solvers are in archive/legacy_solvers/)"),
     )
     parser.add_argument(
         "--async-mesh-hz", type=float, default=0.0,
@@ -1677,13 +1622,6 @@ def main() -> int:
         raise ValueError("fit safety thresholds must be non-negative")
     if args.learnable_checkpoint is None:
         args.learnable_checkpoint = args.smpl_dir / "best_ckpt.pth.tar"
-    if args.solver_profile in ("adaptive-fast", "adaptive-v6", "adaptive-v6.1") and not args.learnable_checkpoint.exists():
-        print(
-            f"adaptive solver checkpoint not found: {args.learnable_checkpoint}; "
-            "use --solver-profile quality to run the retained legacy solver",
-            file=sys.stderr,
-        )
-        return 2
     if (
         args.solver_profile != "commercial-generic-ik"
         and not (args.smpl_dir / "smpl" / "SMPL_NEUTRAL.pkl").exists()
