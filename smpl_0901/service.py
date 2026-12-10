@@ -916,6 +916,7 @@ class Smpl0901Bridge:
                 self.smpl_layer, self.regressor, self.fixed_betas,
                 compute_vertices=bool(self.mesh_faces is not None),
             )
+            self._v7_seed_tracker.set_standing_reference(self.calibration)
             if self.subject_monitor is not None:
                 self.subject_monitor.set_baseline(self.calibration, timestamp_ns=timestamp_ns)
             if self.smplx_preview is not None and hasattr(self.smplx_preview, "calibrate_from_body25"):

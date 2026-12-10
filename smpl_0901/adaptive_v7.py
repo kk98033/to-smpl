@@ -546,21 +546,175 @@ def _solve_single_candidate(
     return body_np, translation, body25, smpl24, G
 
 
+def _rx(angle: float) -> np.ndarray:
+    c, s = float(np.cos(angle)), float(np.sin(angle))
+    return np.array([[1.0, 0.0, 0.0], [0.0, c, -s], [0.0, s, c]], dtype=np.float64)
+
+
+def _rz(angle: float) -> np.ndarray:
+    c, s = float(np.cos(angle)), float(np.sin(angle))
+    return np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+
+
+def estimate_world_up_and_hip_height(calibration_frames: Sequence[np.ndarray]) -> tuple[np.ndarray, float | None]:
+    """Infer coordinate-frame-invariant vertical up axis and standing pelvis height."""
+    leg_ups: list[np.ndarray] = []
+    torso_ups: list[np.ndarray] = []
+    hips: list[np.ndarray] = []
+    for frame in calibration_frames:
+        pts = np.asarray(frame, dtype=np.float64)
+        if pts.shape[0] < 15 or not np.isfinite(pts[8]).all():
+            continue
+        hips.append(pts[8])
+        # Prefer observed legs when visible (less affected by torso lean)
+        leg_vecs = []
+        for idx in (11, 14):  # R_Ankle, L_Ankle
+            if np.isfinite(pts[idx]).all():
+                v = pts[8] - pts[idx]
+                if float(np.linalg.norm(v)) > 0.35:
+                    leg_vecs.append(v)
+        if not leg_vecs:
+            for idx in (10, 13):  # R_Knee, L_Knee
+                if np.isfinite(pts[idx]).all():
+                    v = pts[8] - pts[idx]
+                    if float(np.linalg.norm(v)) > 0.20:
+                        leg_vecs.append(v)
+        if leg_vecs:
+            mean_v = np.mean(leg_vecs, axis=0)
+            n = float(np.linalg.norm(mean_v))
+            if n > 1e-4:
+                leg_ups.append(mean_v / n)
+        if np.isfinite(pts[1]).all():
+            tv = pts[1] - pts[8]
+            tn = float(np.linalg.norm(tv))
+            if tn > 0.20:
+                torso_ups.append(tv / tn)
+
+    pool = leg_ups if len(leg_ups) >= max(3, len(calibration_frames) // 5) else torso_ups
+    if not pool:
+        return np.array([0.0, 1.0, 0.0], dtype=np.float64), None
+    up = np.median(np.stack(pool, axis=0), axis=0)
+    n = float(np.linalg.norm(up))
+    if n < 1e-6:
+        return np.array([0.0, 1.0, 0.0], dtype=np.float64), None
+    up = up / n
+    if not hips:
+        return up, None
+    heights = np.asarray([float(np.dot(h, up)) for h in hips], dtype=np.float64)
+    return up, float(np.percentile(heights, 85))
+
+
+def apply_standing_leg_ik(
+    cache: StaticV7Cache,
+    root_rv: np.ndarray,
+    body_np: np.ndarray,
+    pelvis_pos: np.ndarray,
+    world_up: np.ndarray,
+    baseline_hip_h: float | None,
+) -> np.ndarray:
+    """Natural analytical standing-leg IK for upper-body mode.
+
+    Counter-rotates hips against pelvis pitch/roll so legs hang vertically down
+    along gravity (-world_up) facing the subject's horizontal yaw, bends knees
+    smoothly via exact 2-bone cosine-law IK when the pelvis lowers, and counter-
+    rotates ankles so both feet stay flat and grounded on the floor plane.
+    """
+    out = body_np.copy()
+    R_root = rodrigues_single(root_rv)
+    up = np.asarray(world_up, dtype=np.float64)
+    up_n = float(np.linalg.norm(up))
+    if up_n < 1e-6:
+        return out
+    up = up / up_n
+
+    # Project pelvis forward (+Z col) onto horizontal ground plane
+    fwd_raw = R_root[:, 2]
+    fwd = fwd_raw - float(np.dot(fwd_raw, up)) * up
+    fn = float(np.linalg.norm(fwd))
+    if fn < 0.15:
+        fwd = np.cross(R_root[:, 0], up)
+        fn = float(np.linalg.norm(fwd))
+        if fn < 1e-6:
+            return out
+    fwd = fwd / fn
+    left = np.cross(up, fwd)
+    ln = float(np.linalg.norm(left))
+    if ln < 1e-6:
+        return out
+    left = left / ln
+    fwd = np.cross(left, up)
+
+    # Orthonormal upright standing basis: col0=+X(left), col1=+Y(up), col2=+Z(forward)
+    R_stand = np.column_stack((left, up, fwd))
+    R_hip_base = R_root.T @ R_stand
+
+    # Exact subject thigh (L1) and shin (L2) lengths from calibrated SMPL cache
+    bo = cache.bone_offsets
+    L1 = 0.5 * (float(np.linalg.norm(bo[4])) + float(np.linalg.norm(bo[5])))
+    L2 = 0.5 * (float(np.linalg.norm(bo[7])) + float(np.linalg.norm(bo[8])))
+    max_reach = L1 + L2
+    if max_reach < 0.30:
+        return out
+
+    drop = 0.0
+    if baseline_hip_h is not None and np.isfinite(pelvis_pos).all():
+        cur_h = float(np.dot(pelvis_pos, up))
+        drop = float(np.clip(baseline_hip_h - cur_h, 0.0, 0.35 * max_reach))
+
+    # Gentle natural standing micro-flex (0.008 m) + pelvis crouch drop
+    h = float(np.clip(max_reach - drop - 0.008, 0.55 * max_reach, max_reach - 0.004))
+    cos_hip = float(np.clip((L1 * L1 + h * h - L2 * L2) / max(2.0 * L1 * h, 1e-8), -1.0, 1.0))
+    cos_knee_int = float(np.clip((L1 * L1 + L2 * L2 - h * h) / max(2.0 * L1 * L2, 1e-8), -1.0, 1.0))
+    hip_flex_mag = float(np.arccos(cos_hip))          # > 0
+    knee_bend = float(np.pi - np.arccos(cos_knee_int))  # > 0 (bends shin backward / knee forward)
+    ankle_dorsi = hip_flex_mag - knee_bend            # keeps sole 100% flat on ground plane
+
+    # Subtle natural shoulder-width leg splay (~2.3 deg) with flat feet
+    splay = 0.04
+    R_lhip = R_hip_base @ _rx(-hip_flex_mag) @ _rz(+splay)
+    R_rhip = R_hip_base @ _rx(-hip_flex_mag) @ _rz(-splay)
+    R_lknee = _rx(+knee_bend)
+    R_rknee = _rx(+knee_bend)
+    R_lankle = _rx(ankle_dorsi) @ _rz(-splay)
+    R_rankle = _rx(ankle_dorsi) @ _rz(+splay)
+
+    out[0] = rotmat_to_rotvec(R_lhip)    # SMPL joint 1: L_Hip
+    out[1] = rotmat_to_rotvec(R_rhip)    # SMPL joint 2: R_Hip
+    out[3] = rotmat_to_rotvec(R_lknee)   # SMPL joint 4: L_Knee
+    out[4] = rotmat_to_rotvec(R_rknee)   # SMPL joint 5: R_Knee
+    out[6] = rotmat_to_rotvec(R_lankle)  # SMPL joint 7: L_Ankle
+    out[7] = rotmat_to_rotvec(R_rankle)  # SMPL joint 8: R_Ankle
+    return out
+
+
 class AdaptiveV7Tracker:
     """Pure-CPU analytical SMPL HybrIK tracker (zero Learnable-SMPLify, zero Adam)."""
 
     def __init__(self, smpl_layer, regressor, fixed_betas, *,
-                 compute_vertices: bool = False):
+                 compute_vertices: bool = False,
+                 world_up: np.ndarray | None = None,
+                 baseline_hip_h: float | None = None):
         self.smpl_layer = smpl_layer
         self.regressor = regressor
         self.fixed_betas = fixed_betas
         self.compute_vertices = bool(compute_vertices)
         self.cache = build_v7_cache(smpl_layer, regressor, fixed_betas)
+        self.world_up = (
+            np.asarray(world_up, dtype=np.float64)
+            if world_up is not None
+            else np.array([0.0, 1.0, 0.0], dtype=np.float64)
+        )
+        self.baseline_hip_h = baseline_hip_h
         self.quality = None
         self.history: list[tuple[int, np.ndarray]] = []
         self.frame_index = 0
         self.facing_sign = 1.0
         self.region_motion = v6_ops.RegionalMotionEstimator()
+
+    def set_standing_reference(self, calibration_frames: Sequence[np.ndarray]) -> None:
+        up, hip_h = estimate_world_up_and_hip_height(calibration_frames)
+        self.world_up = up
+        self.baseline_hip_h = hip_h
 
     def initialize(self, target_np, timestamp_ns, root, body, translation, pred_smpl24):
         self.quality = gate_ops.GeometryQualityEstimator(target_np, 30.0)
@@ -589,6 +743,9 @@ class AdaptiveV7Tracker:
         zero_body = np.zeros((23, 3), dtype=np.float64)
         body_np, _, _, _, _ = _solve_single_candidate(
             self.cache, root_rv, zero_body, tgt_f64, left_hand, right_hand
+        )
+        body_np = apply_standing_leg_ik(
+            self.cache, root_rv, body_np, tgt_f64[8], self.world_up, self.baseline_hip_h
         )
         J_f, G_f = fk_smpl24(self.cache.rest_np, self.cache.parents, self.cache.bone_offsets, root_rv, body_np)
         unaligned_b25 = _body25_from_fk(self.cache, J_f, G_f)
@@ -713,7 +870,14 @@ class AdaptiveV7Tracker:
             weights_np, diagnostic, region_motion,
         )
         final_root = gated.root.astype(np.float64)
-        final_body = gated.body.astype(np.float64)
+        final_body = apply_standing_leg_ik(
+            self.cache,
+            final_root,
+            gated.body.astype(np.float64),
+            safe_target_np[8],
+            self.world_up,
+            self.baseline_hip_h,
+        )
 
         device = self.fixed_betas.device
         if self.compute_vertices:
