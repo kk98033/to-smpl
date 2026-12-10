@@ -138,6 +138,107 @@ def estimate_fixed_betas(
     return shared_betas.squeeze(0).detach()
 
 
+def estimate_fixed_betas_fast(
+    smpl_layer: nn.Module,
+    body25_regressor: torch.Tensor,
+    calibration_body25: torch.Tensor,
+    *,
+    joint_indices: Sequence[int] = tuple(range(15)),
+    beta_prior_weight: float = 0.001,
+    beta_limit: float = 3.0,
+) -> torch.Tensor:
+    """Fast exact-basis 10-D SMPL beta calibration from observed bone lengths.
+
+    Uses the exact linear SMPL rest-joint basis:
+        J_rest(betas) = (J_reg @ v_template) + (J_reg @ shapedirs[:, :, :10]) @ betas
+    Avoids running 150 iterations of 6,890-vertex LBS on 30 frames (~7 s on 1 CPU
+    core), finishing in ~5-15 ms while staying inside the genuine SMPL shape space.
+    """
+    from scipy.optimize import least_squares
+
+    device = calibration_body25.device
+    if calibration_body25.shape[0] == 0:
+        return torch.zeros(10, dtype=torch.float32, device=device)
+
+    obs = calibration_body25.detach().cpu().numpy().astype(np.float64)
+    selected = set(int(j) for j in joint_indices)
+
+    # Exact Body25 rest-joint linear basis from SMPL_NEUTRAL.pkl + J_regressor_body25
+    v_template = smpl_layer.v_template.detach().cpu().numpy().astype(np.float64)
+    shapedirs = smpl_layer.shapedirs[:, :, :10].detach().cpu().numpy().astype(np.float64)
+    reg = body25_regressor.detach().cpu().numpy().astype(np.float64)
+    j0 = reg @ v_template                                    # (25, 3)
+    dj = np.einsum("jv,vck->jck", reg, shapedirs)            # (25, 3, 10)
+
+    # Candidate bone pairs (u, v, weight) in Body25 indexing
+    candidate_bones = (
+        (8, 1, 2.2),    # MidHip -> Neck (torso height)
+        (1, 0, 0.8),    # Neck -> Nose (head height)
+        (2, 5, 1.8),    # R_Shoulder -> L_Shoulder (shoulder breadth)
+        (1, 2, 1.2),    # Neck -> R_Shoulder
+        (1, 5, 1.2),    # Neck -> L_Shoulder
+        (9, 2, 1.2),    # R_Hip -> R_Shoulder (right torso side)
+        (12, 5, 1.2),   # L_Hip -> L_Shoulder (left torso side)
+        (8, 2, 1.0),    # MidHip -> R_Shoulder (torso diagonal)
+        (8, 5, 1.0),    # MidHip -> L_Shoulder (torso diagonal)
+        (9, 12, 1.0),   # R_Hip -> L_Hip (pelvis width)
+        (2, 3, 1.4),    # R_UpperArm
+        (5, 6, 1.4),    # L_UpperArm
+        (3, 4, 1.2),    # R_Forearm
+        (6, 7, 1.2),    # L_Forearm
+        (9, 10, 1.2),   # R_Thigh
+        (12, 13, 1.2),  # L_Thigh
+        (10, 11, 1.0),  # R_Shin
+        (13, 14, 1.0),  # L_Shin
+    )
+    active_u: list[int] = []
+    active_v: list[int] = []
+    target_lens: list[float] = []
+    sqrt_weights: list[float] = []
+    for u, v, w in candidate_bones:
+        if u not in selected or v not in selected:
+            continue
+        p_u = obs[:, u, :]
+        p_v = obs[:, v, :]
+        valid = np.isfinite(p_u).all(axis=1) & np.isfinite(p_v).all(axis=1)
+        if not np.any(valid):
+            continue
+        dists = np.linalg.norm(p_u[valid] - p_v[valid], axis=1)
+        dists = dists[(dists > 0.03) & (dists < 1.2)]
+        if dists.size == 0:
+            continue
+        active_u.append(u)
+        active_v.append(v)
+        target_lens.append(float(np.median(dists)))
+        sqrt_weights.append(float(np.sqrt(w)))
+
+    if len(active_u) < 3:
+        return torch.zeros(10, dtype=torch.float32, device=device)
+
+    u_idx = np.asarray(active_u, dtype=np.int64)
+    v_idx = np.asarray(active_v, dtype=np.int64)
+    obs_len = np.asarray(target_lens, dtype=np.float64)
+    sw = np.asarray(sqrt_weights, dtype=np.float64)
+    # Precompute difference basis: (E, 3) and (E, 3, 10)
+    d0 = j0[u_idx] - j0[v_idx]
+    dd = dj[u_idx] - dj[v_idx]
+    reg_s = float(np.sqrt(max(beta_prior_weight, 1e-6)))
+
+    def residuals(b: np.ndarray) -> np.ndarray:
+        seg = d0 + np.einsum("eck,k->ec", dd, b)
+        pred_len = np.linalg.norm(seg, axis=1)
+        return np.concatenate([(pred_len - obs_len) * sw, reg_s * b])
+
+    lim = float(beta_limit) if beta_limit > 0 else 5.0
+    res = least_squares(
+        residuals,
+        np.zeros(10, dtype=np.float64),
+        bounds=(-lim, lim),
+        max_nfev=60,
+    )
+    return torch.tensor(res.x.astype(np.float32), dtype=torch.float32, device=device)
+
+
 def zero_pose_components_(body: torch.Tensor, pose_indices: Sequence[int]) -> None:
     """In-place lock selected SMPL body-pose joints to their forward/rest rotation."""
     with torch.no_grad():

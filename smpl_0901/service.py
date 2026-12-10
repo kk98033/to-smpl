@@ -893,15 +893,22 @@ class Smpl0901Bridge:
         self.last_input_ptp_ns = current
 
     def _calibrate(self, timestamp_ns: int | None = None) -> None:
-        from .fixed_betas_fitter import estimate_fixed_betas
+        from .fixed_betas_fitter import estimate_fixed_betas, estimate_fixed_betas_fast
 
         target = self.torch.tensor(np.stack(self.calibration), dtype=self.torch.float32, device=self.device)
-        self.fixed_betas = estimate_fixed_betas(
-            self.smpl_layer, self.regressor, target,
-            iterations=self.args.calibration_iterations,
-            joint_indices=FIT_PROFILES[self.args.fit_profile],
-            beta_limit=self.args.beta_limit,
-        )
+        if self.args.solver_profile == "adaptive-v7":
+            self.fixed_betas = estimate_fixed_betas_fast(
+                self.smpl_layer, self.regressor, target,
+                joint_indices=FIT_PROFILES[self.args.fit_profile],
+                beta_limit=self.args.beta_limit,
+            )
+        else:
+            self.fixed_betas = estimate_fixed_betas(
+                self.smpl_layer, self.regressor, target,
+                iterations=self.args.calibration_iterations,
+                joint_indices=FIT_PROFILES[self.args.fit_profile],
+                beta_limit=self.args.beta_limit,
+            )
         print(f"[bridge] calibration complete; fixed betas={self.fixed_betas.cpu().numpy().round(3).tolist()}")
         if self.args.solver_profile == "adaptive-v7":
             from .adaptive_v7 import AdaptiveV7Tracker
@@ -1678,6 +1685,16 @@ def main() -> int:
             f"[bridge] SMPL-X preview={args.smplx_preview_json} "
             f"model={args.smplx_model} faces={args.smplx_preview_faces}"
         )
+    import signal
+
+    def _on_sigterm(_signum, _frame):
+        raise KeyboardInterrupt
+
+    try:
+        signal.signal(signal.SIGTERM, _on_sigterm)
+    except (ValueError, OSError):
+        pass
+
     received = sent = held = candidate_sent = dropped = raw_sent = raw_dropped = 0
     try:
         for record in iter_json_records(args.input):

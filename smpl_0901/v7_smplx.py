@@ -344,7 +344,25 @@ def _atomic_write_json(path: Path, data: dict) -> None:
 
 
 def _mesh_worker_main(cfg: dict, in_q: mp.Queue) -> None:
+    import ctypes
     import inspect
+    import signal
+
+    # Guarantee 0 MiB GPU VRAM in this pure-CPU worker even when parent sees CUDA
+    os.environ["CUDA_VISIBLE_DEVICES"] = ""
+
+    # On Linux, ask the kernel to SIGTERM this child immediately if parent dies
+    if sys.platform.startswith("linux"):
+        try:
+            libc = ctypes.CDLL("libc.so.6")
+            libc.prctl(1, signal.SIGTERM)  # PR_SET_PDEATHSIG = 1
+        except Exception:
+            pass
+
+    parent_pid = cfg.get("parent_pid")
+    if parent_pid is not None and os.getppid() != parent_pid:
+        return
+
     if not hasattr(inspect, "getargspec"):
         inspect.getargspec = inspect.getfullargspec
     for _n, _v in {
@@ -386,6 +404,8 @@ def _mesh_worker_main(cfg: dict, in_q: mp.Queue) -> None:
 
     last_ts = 0.0
     while True:
+        if parent_pid is not None and os.getppid() != parent_pid:
+            break
         try:
             msg = in_q.get(timeout=0.1)
         except queue.Empty:
@@ -490,6 +510,7 @@ class AsyncMeshPreviewProcess:
     """Zero-GIL multiprocessing background preview writer for SMPL/SMPL-X."""
 
     def __init__(self, **cfg) -> None:
+        cfg["parent_pid"] = os.getpid()
         ctx = mp.get_context("spawn")
         self._q = ctx.Queue(maxsize=4)
         self._proc = ctx.Process(target=_mesh_worker_main, args=(cfg, self._q), daemon=True)
