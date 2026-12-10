@@ -1,6 +1,6 @@
 # SMPL 0901 Live Bridge (to-smpl)
 
-> **正式預設版本：`adaptive-v7`（V7.1 純 CPU 解析式 SMPL HybrIK）** — 詳見 [Adaptive V7 文件](docs/ADAPTIVE_V7.md) 與 [獨立效能量測](docs/STANDALONE_BENCHMARK.md)。
+> **正式預設版本：`adaptive-v7`（V7 純 CPU 解析式 SMPL HybrIK）** — 詳見 [Adaptive V7 文件](docs/ADAPTIVE_V7.md) 與 [獨立效能量測](docs/STANDALONE_BENCHMARK.md)。
 > - 求解真實 `SMPL_NEUTRAL.pkl`＋校準 10 維 `fixed_betas`＋`J_regressor_body25.npy`，輸出標準 Unity `SMV2`（UDP 9095）與原始骨架 `RSV1`（UDP 9096），**不再依賴 `Learnable-SMPLify` (`best_ckpt.pth.tar`) 或每幀 Adam autograd**。
 > - 穩態純 CPU 執行（0 MiB GPU VRAM、0% 與 MVSP 搶佔 GPU），單獨 SMPL 離線達 **~195 fits/s**（`p50 = 4.66 ms`、`p95 = 4.91 ms`）；搭配 `--async-mesh-hz 5.0` 獨立子程序零 GIL 輸出體型校準版 SMPL-X 含手指預覽，並內建**防 180° 轉身反轉**與**工廠換人自動重校準**。
 > - 舊版 V5 / V6 / V6.1 (`Learnable-SMPLify`) 求解器與 `model_lab/` 實驗目錄皆已歸檔至 `archive/legacy_solvers/` 與 `archive/model_lab/`；另保留 `commercial-generic-ik`（Generic IK 雙橋）與 `quality` 傳統最佳化回退模式。
@@ -136,7 +136,7 @@ Bridge 預設每 10 個成功 fit 輸出一筆 `[bridge] distortion {JSON}` stru
 
 | Profile | 用途 | 實測表現（本機 RTX 3090 / i5-13600K） |
 | :--- | :--- | :--- |
-| **`adaptive-v7`（預設，V7.1）** | **正式場域預設**：純 CPU 解析式 SMPL HybrIK（無 `Learnable-SMPLify`、0 GPU 搶佔）＋防 180° 轉身反轉＋體型校準 SMPL-X 預覽（可選 `--async-mesh-hz 5.0` 零 GIL 子程序）＋工廠換人自動重校準 | 真實場域 9,000 筆：**195.71 fits/s**、`proc p50 4.66 ms`、`p95 4.91 ms`、真實 SMPL `MPJPE p50 27.3 mm`、軀幹 `1.3°`；本機 30 Hz 即時 UDP（含 5 Hz SMPL-X）：**30.00 FPS**、0 GIL 掉幀、`E2E p50 5.94 ms` |
+| **`adaptive-v7`（預設，V7）** | **正式場域預設**：純 CPU 解析式 SMPL HybrIK（無 `Learnable-SMPLify`、0 GPU 搶佔）＋防 180° 轉身反轉＋體型校準 SMPL-X 預覽（可選 `--async-mesh-hz 5.0` 零 GIL 子程序）＋工廠換人自動重校準 | 真實場域 9,000 筆：**195.71 fits/s**、`proc p50 4.66 ms`、`p95 4.91 ms`、真實 SMPL `MPJPE p50 27.3 mm`、軀幹 `1.3°`；本機 30 Hz 即時 UDP（含 5 Hz SMPL-X）：**30.00 FPS**、0 GIL 掉幀、`E2E p50 5.94 ms` |
 | `commercial-generic-ik` | 商用資產隔離路徑；固定骨長 analytic IK＋輸入方向／解剖 guard；不載入 SMPL、SMPL-X、PyTorch 或 checkpoint | 0927 同幀 1,695 幀：365.90 FPS、p50 50.42 mm、92.21% accepted |
 | `quality` | 舊版 50-step soft-target optimizer；A/B 與緊急回退 | 精度優先，速度約 2–4 FPS |
 
@@ -153,7 +153,7 @@ Generic IK 的全身旋轉與左右 Hand21（各 15 個手指關節旋轉）forw
 這個 SMPL-X surface 只是視覺化蒙皮，不會把 Generic IK 改成 SMPL fitting，且須遵守 SMPL-X 授權。
 
 
-### 核心演算法亮點（V7.1 `adaptive-v7`）
+### 核心演算法亮點（V7 `adaptive-v7`）
 1. **Fixed Betas 體型校準＋工廠換人自動重校準**：開機前 30 幀估計專屬 10 維 SMPL `fixed_betas`（與 10 維 SMPL-X `calibrated_betas`）；內建 `SubjectChangeMonitor`，當機台空出 ≥ 5 秒後換人重入（體型變化 ≥ 8%）或無空檔快速換人（連續 45 幀軀幹高度漂移 ≥ 14%）時，自動重算兩側體型參數。
 2. **純 CPU 增量式解析 HybrIK**：預快取中性姿勢 Body25→SMPL24 局部偏移，透過 Kabsch 脊椎分配、鎖骨擺動、雙層手臂 Swing-Twist IK＋Hand21 掌面法向前臂自轉求解，完全不需 `Learnable-SMPLify` 或每幀 GPU 同步。
 3. **座標系無關防 180° 轉身反轉（`V7OrientationEstimator`）**：依實際軀幹垂直軸檢核鼻子與手腕前後一致性，避免作業員真實轉身時遭誤判左右對調反轉。
@@ -272,7 +272,7 @@ cd /path/to/digital-twin-pose
 
 ```text
 smpl_0901/                 Python 常駐 bridge、V7 解析式 SMPL/SMPL-X 求解器、換人重校準與二進位協定
-docs/ADAPTIVE_V7.md        V7.1 (adaptive-v7) 架構、零 GIL 預覽與換人重校準說明
+docs/ADAPTIVE_V7.md        V7 (adaptive-v7) 架構、零 GIL 預覽與換人重校準說明
 docs/UNITY_FAKE_SENDER.md  Conda 錄製／重播 Unity SMV2 + RSV1
 models/                    Body25 regressor 與 SMPL 模型（授權檔不進版控）
 archive/legacy_solvers/    已歸檔之舊版 V5/V6 Learnable-SMPLify 求解器

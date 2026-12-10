@@ -1470,7 +1470,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--solver-profile", choices=("adaptive-v7", "commercial-generic-ik", "quality"),
         default="adaptive-v7",
-        help=("adaptive-v7 (default, V7.1) is the pure-CPU analytical SMPL HybrIK solver with zero-GIL async SMPL-X preview and automatic worker-swap recalibration; "
+        help=("adaptive-v7 (default) is the pure-CPU analytical SMPL HybrIK solver with zero-GIL async SMPL-X preview and automatic worker-swap recalibration; "
               "commercial-generic-ik is asset-independent analytic IK; quality keeps the legacy optimizer (legacy V5/V6 Learnable-SMPLify solvers are in archive/legacy_solvers/)"),
     )
     parser.add_argument(

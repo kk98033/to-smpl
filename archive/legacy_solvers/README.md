@@ -1,6 +1,6 @@
 # Archived Legacy Solvers (V5 / V6 / V6.1 Learnable-SMPLify)
 
-These modules were superseded by `smpl_0901/adaptive_v7.py` and `smpl_0901/v7_smplx.py` (V7.1):
+These modules were superseded by `smpl_0901/adaptive_v7.py` and `smpl_0901/v7_smplx.py` (V7):
 
 - `learnable_prior.py`: Neural prior wrapper around `archive/Learnable-SMPLify/src` (`best_ckpt.pth.tar`).
 - `adaptive_batched_ik.py`: GPU batched SMPL LBS Joint IK used by V5/V6.
