@@ -134,18 +134,18 @@ Bridge 預設每 10 個成功 fit 輸出一筆 `[bridge] distortion {JSON}` stru
 
 ### 正式 solver profile
 
-| Profile | 用途 | Rig B 同片段實測 |
+| Profile | 用途 | 實測表現（本機 RTX 3090 / i5-13600K） |
 | :--- | :--- | :--- |
-| `commercial-generic-ik` | 商用資產隔離路徑；固定骨長 analytic IK + V6.1 輸入方向／解剖 guard；不載入 SMPL、SMPL-X、PyTorch 或 checkpoint | 0927 同幀 1,695 幀：365.90 FPS、p50 50.42 mm、92.21% accepted |
-| `adaptive-fast`（預設） | 即時場域；neural prior + batched IK + adaptive refinement + regional gate | steady-state 49.39 FPS、p50 50.38 mm、31/31 accepted |
-| `adaptive-v6`（PK-SSM 候選） | V5 solver + 分區輸入狀態估計 + motion-aware regional gate | 0927 完整錄製：1,523 accepted、324 HOLD、22 resets；詳見 model-lab 0928 報告 |
-| `adaptive-v6.1`（方向防護） | V6 + 六幀軀幹初始化 + 解剖／翻面 guard + 手臂獨立重新掛接 | 同負載 A/B：13.51 FPS；大於 120° 軀幹翻面 12 → 0 |
-| `quality` | 舊版 50-step optimizer；A/B 與緊急回退 | 精度優先，速度約 2–4 FPS |
+| **`adaptive-v7`（預設，V7.1）** | **正式場域預設**：純 CPU 解析式 SMPL HybrIK（無 `Learnable-SMPLify`、0 GPU 搶佔）＋防 180° 轉身反轉＋體型校準 SMPL-X 預覽（可選 `--async-mesh-hz 5.0` 零 GIL 子程序）＋工廠換人自動重校準 | 真實場域 9,000 筆：**195.71 fits/s**、`proc p50 4.66 ms`、`p95 4.91 ms`、真實 SMPL `MPJPE p50 27.3 mm`、軀幹 `1.3°`；本機 30 Hz 即時 UDP（含 5 Hz SMPL-X）：**30.00 FPS**、0 GIL 掉幀、`E2E p50 5.94 ms` |
+| `commercial-generic-ik` | 商用資產隔離路徑；固定骨長 analytic IK＋輸入方向／解剖 guard；不載入 SMPL、SMPL-X、PyTorch 或 checkpoint | 0927 同幀 1,695 幀：365.90 FPS、p50 50.42 mm、92.21% accepted |
+| `quality` | 舊版 50-step soft-target optimizer；A/B 與緊急回退 | 精度優先，速度約 2–4 FPS |
 
-上述正式 Bridge smoke test 使用既有 Rig B 最長連續 accepted 片段（20 幀體型校正、1 幀 seed、30 幀 steady state）；時間只計 SMPL solver，不含上游 Pipeline、UDP、Dashboard 與 Unity。`adaptive-fast` 的首幀使用高品質 optimizer 建立可信 seed，之後才切換快速追蹤。切換 profile 不改變 UDP 9100、SMV2/9095、RSV1/9096 或 Unity 設定；同一時間只能啟動一個 Bridge。
+> 舊版 V5 (`adaptive-fast`)、V6 (`adaptive-v6`) 與 V6.1 (`adaptive-v6.1`) 皆依賴 `Learnable-SMPLify` (`best_ckpt.pth.tar`) 且在單卡下會與 MVSP 搶佔 GPU；相關程式碼與實驗記錄已完整歸檔至 `archive/legacy_solvers/` 與 `archive/model_lab/`。詳細 V7 演算法與實測請見 [docs/ADAPTIVE_V7.md](docs/ADAPTIVE_V7.md)。
+
+切換 profile 不改變 UDP 9100、SMV2/9095、RSV1/9096 或 Unity 設定；同一時間只能啟動一個 Bridge。
 `commercial-generic-ik` 的 mesh、材質與 avatar 必須另選可商用授權資產。它輸出與既有 Unity 相容的
-SMV2 22-body rotations 與 RSV1/Hand21；預設不載入或產生 SMPL/SMPL-X surface。完整比較與影片位於
-`model_lab/comparisons/runs/20260929_commercial_generic_ik/`。
+SMV2 22-body rotations 與 RSV1/Hand21；預設不載入或產生 SMPL/SMPL-X surface。歷史比較資料已歸檔於
+`archive/model_lab/comparisons/`。
 
 Generic IK 本身會在下肢觀測有效時解算髖、膝與踝，並以全身關節計算殘差；腿部暫時缺點時才退回
 上半身品質閘門。若指定 `--smplx-preview-json`，可選擇性使用授權的 SMPL-X neutral 資產，把
@@ -153,11 +153,11 @@ Generic IK 的全身旋轉與左右 Hand21（各 15 個手指關節旋轉）forw
 這個 SMPL-X surface 只是視覺化蒙皮，不會把 Generic IK 改成 SMPL fitting，且須遵守 SMPL-X 授權。
 
 
-### 核心演算法亮點
-1. **Fixed Betas 體型鎖定**：預設收集 30 個通過目前 profile 品質閘門的 frame，估計一次性身材參數 $\beta$，並將每個係數限制在 `[-3,3]`，避免遮擋點被永久吸收到體型。
-2. **遮擋友善 Soft-Target**：`upper-body` 模式不使用膝／腳踝 target；`full` 模式才對手腕與腳踝增加端點權重。
-3. **軀幹法向量與 Spine 穩定**：計算肩-髖法向量，並正則化 spine1/2/3；neck、head 固定朝向胸口前方，避免前後翻轉及沿骨軸扭曲。
-4. **Hybrid 混合骨架驅動**：SMPL 驅動身體至前臂，左右 wrist 使用自然零旋轉跟隨前臂；原始 Hand21 wrist-local 幾何與 ROM 限制驅動 10 根手指。
+### 核心演算法亮點（V7.1 `adaptive-v7`）
+1. **Fixed Betas 體型校準＋工廠換人自動重校準**：開機前 30 幀估計專屬 10 維 SMPL `fixed_betas`（與 10 維 SMPL-X `calibrated_betas`）；內建 `SubjectChangeMonitor`，當機台空出 ≥ 5 秒後換人重入（體型變化 ≥ 8%）或無空檔快速換人（連續 45 幀軀幹高度漂移 ≥ 14%）時，自動重算兩側體型參數。
+2. **純 CPU 增量式解析 HybrIK**：預快取中性姿勢 Body25→SMPL24 局部偏移，透過 Kabsch 脊椎分配、鎖骨擺動、雙層手臂 Swing-Twist IK＋Hand21 掌面法向前臂自轉求解，完全不需 `Learnable-SMPLify` 或每幀 GPU 同步。
+3. **座標系無關防 180° 轉身反轉（`V7OrientationEstimator`）**：依實際軀幹垂直軸檢核鼻子與手腕前後一致性，避免作業員真實轉身時遭誤判左右對調反轉。
+4. **體型校準 SMPL-X＋零 GIL 非同步預覽**：以精確 `MidHip` 對齊與無 SciPy 增量手部 IK 驅動 10 根手指；開啟 `--async-mesh-hz 5.0` 時由獨立 `multiprocessing` 子程序寫出預覽檔，不影響 30 FPS 主管線。
 
 ---
 
@@ -219,15 +219,14 @@ Bridge 沒有 HTTP/REST API；三個 UDP 介面的正式合約與 decoder 說明
 
 ## 6. 快速啟動指南
 
-### 步驟 1：啟動 SMPL 0901 Bridge
+### 步驟 1：啟動 SMPL 0901 Bridge（預設 `adaptive-v7`）
 ```bash
-# 在 to-smpl 目錄下啟動
+# 在 to-smpl 目錄下啟動（純 CPU 0 搶佔 GPU + 零 GIL 5 Hz SMPL-X 預覽 + 自動換人重校準）
 smpl-0901-bridge \
   --input udp://0.0.0.0:9100 \
   --smpl-dir /path/to/to-smpl/models \
-  --device cuda \
-  --solver-profile adaptive-fast \
-  --learnable-checkpoint /path/to/to-smpl/models/best_ckpt.pth.tar \
+  --device cpu \
+  --solver-profile adaptive-v7 \
   --unity-host 127.0.0.1 \
   --unity-port 9095 \
   --raw-skeleton-host 127.0.0.1 \
@@ -235,21 +234,16 @@ smpl-0901-bridge \
   --fit-profile upper-body \
   --calibration-frames 30 \
   --beta-limit 3 \
-  --fit-jsonl artifacts/live/smpl_fit.jsonl
+  --fit-jsonl artifacts/live/smpl_fit.jsonl \
+  --mesh-preview-json artifacts/live/smpl_mesh.json \
+  --smplx-preview-json artifacts/live/smplx_mesh.json \
+  --async-mesh-hz 5.0
 ```
 
-新版 PK-SSM 的 V6 A/B 啟動方式只需將 solver 改為：
+Docker Compose（預設即啟用 `adaptive-v7`、`cpu` 與 `--async-mesh-hz 5.0`）：
 
 ```bash
-# CLI
---solver-profile adaptive-v6
-
-# 若要驗證方向防護版
---solver-profile adaptive-v6.1
-
-# Docker Compose
 sudo UNITY_HOST=192.168.200.1 \
-  SMPL_SOLVER_PROFILE=adaptive-v6 \
   docker compose up -d --build --force-recreate bridge
 ```
 
@@ -277,12 +271,15 @@ cd /path/to/digital-twin-pose
 ## 專案結構
 
 ```text
-smpl_0901/                 Python 常駐 bridge、fitter 與二進位協定
+smpl_0901/                 Python 常駐 bridge、V7 解析式 SMPL/SMPL-X 求解器、換人重校準與二進位協定
+docs/ADAPTIVE_V7.md        V7.1 (adaptive-v7) 架構、零 GIL 預覽與換人重校準說明
 docs/UNITY_FAKE_SENDER.md  Conda 錄製／重播 Unity SMV2 + RSV1
-models/                    Body25 regressor 與 SMPL 模型
+models/                    Body25 regressor 與 SMPL 模型（授權檔不進版控）
+archive/legacy_solvers/    已歸檔之舊版 V5/V6 Learnable-SMPLify 求解器
+archive/model_lab/         已歸檔之歷史模型實驗與比較腳本
 unity/SMPL0901Player/      獨立的 SMV2/RSV1 Hybrid Unity 播放器
 unity/CustomSMPL/          舊版播放器參考副本
-tests/                     輸入 schema 與 Python/Unity protocol contract 測試
+tests/                     輸入 schema、V7 演算法／換人重校準與 Python/Unity protocol contract 測試
 ```
 若目前只需要 Dashboard 診斷而尚未決定 Unity 接收端，可傳入 `--unity-port 0` 停用 SMV2 UDP；
 `--fit-jsonl` 仍會持續輸出 Generic IK 求解結果。
