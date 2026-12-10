@@ -557,8 +557,13 @@ def _rz(angle: float) -> np.ndarray:
 
 
 def estimate_world_up_and_hip_height(calibration_frames: Sequence[np.ndarray]) -> tuple[np.ndarray, float | None]:
-    """Infer coordinate-frame-invariant vertical up axis and standing pelvis height."""
-    leg_ups: list[np.ndarray] = []
+    """Infer coordinate-frame-invariant vertical up axis and standing pelvis height.
+
+    Uses torso vertical (Neck - MidHip) as the trusted primary anchor so off-camera
+    or hallucinated ankles (common in upper-body rigs) can never corrupt world_up.
+    Observed legs are only blended when their length is human-plausible (0.55..1.25 m)
+    AND they agree with torso_up within 25 deg.
+    """
     torso_ups: list[np.ndarray] = []
     hips: list[np.ndarray] = []
     for frame in calibration_frames:
@@ -566,38 +571,52 @@ def estimate_world_up_and_hip_height(calibration_frames: Sequence[np.ndarray]) -
         if pts.shape[0] < 15 or not np.isfinite(pts[8]).all():
             continue
         hips.append(pts[8])
-        # Prefer observed legs when visible (less affected by torso lean)
-        leg_vecs = []
-        for idx in (11, 14):  # R_Ankle, L_Ankle
-            if np.isfinite(pts[idx]).all():
-                v = pts[8] - pts[idx]
-                if float(np.linalg.norm(v)) > 0.35:
-                    leg_vecs.append(v)
-        if not leg_vecs:
-            for idx in (10, 13):  # R_Knee, L_Knee
-                if np.isfinite(pts[idx]).all():
-                    v = pts[8] - pts[idx]
-                    if float(np.linalg.norm(v)) > 0.20:
-                        leg_vecs.append(v)
-        if leg_vecs:
-            mean_v = np.mean(leg_vecs, axis=0)
-            n = float(np.linalg.norm(mean_v))
-            if n > 1e-4:
-                leg_ups.append(mean_v / n)
         if np.isfinite(pts[1]).all():
             tv = pts[1] - pts[8]
             tn = float(np.linalg.norm(tv))
-            if tn > 0.20:
+            if 0.25 <= tn <= 0.90:
                 torso_ups.append(tv / tn)
 
-    pool = leg_ups if len(leg_ups) >= max(3, len(calibration_frames) // 5) else torso_ups
-    if not pool:
+    if not torso_ups:
         return np.array([0.0, 1.0, 0.0], dtype=np.float64), None
-    up = np.median(np.stack(pool, axis=0), axis=0)
-    n = float(np.linalg.norm(up))
-    if n < 1e-6:
+    torso_up = np.median(np.stack(torso_ups, axis=0), axis=0)
+    tn = float(np.linalg.norm(torso_up))
+    if tn < 1e-6:
         return np.array([0.0, 1.0, 0.0], dtype=np.float64), None
-    up = up / n
+    torso_up = torso_up / tn
+
+    # Only use observed legs if plausible human length AND aligned with torso_up
+    leg_ups: list[np.ndarray] = []
+    for frame in calibration_frames:
+        pts = np.asarray(frame, dtype=np.float64)
+        if pts.shape[0] < 15 or not np.isfinite(pts[8]).all():
+            continue
+        valid_vecs = []
+        for idx in (11, 14):  # R_Ankle, L_Ankle
+            if np.isfinite(pts[idx]).all():
+                v = pts[8] - pts[idx]
+                ln = float(np.linalg.norm(v))
+                if 0.55 <= ln <= 1.25 and float(np.dot(v / ln, torso_up)) >= 0.90:
+                    valid_vecs.append(v / ln)
+        if valid_vecs:
+            mv = np.mean(valid_vecs, axis=0)
+            mn = float(np.linalg.norm(mv))
+            if mn > 1e-4:
+                leg_ups.append(mv / mn)
+
+    if len(leg_ups) >= max(5, len(calibration_frames) // 3):
+        up = np.median(np.stack(leg_ups, axis=0), axis=0)
+        up /= max(float(np.linalg.norm(up)), 1e-8)
+    else:
+        up = torso_up
+
+    # Snap cleanly to cardinal gravity axis when within ~25 deg (covers -X factory/indoor & +Y AMASS/H36M)
+    dom = int(np.argmax(np.abs(up)))
+    if abs(float(up[dom])) >= 0.90:
+        cardinal = np.zeros(3, dtype=np.float64)
+        cardinal[dom] = 1.0 if up[dom] >= 0.0 else -1.0
+        up = cardinal
+
     if not hips:
         return up, None
     heights = np.asarray([float(np.dot(h, up)) for h in hips], dtype=np.float64)
@@ -647,6 +666,11 @@ def apply_standing_leg_ik(
     # Orthonormal upright standing basis: col0=+X(left), col1=+Y(up), col2=+Z(forward)
     R_stand = np.column_stack((left, up, fwd))
     R_hip_base = R_root.T @ R_stand
+    # Hard safety clamp on hip counter-tilt (<= 45 deg) so corrupted input never swings legs sideways
+    hip_rv = rotmat_to_rotvec(R_hip_base)
+    hip_ang = float(np.linalg.norm(hip_rv))
+    if hip_ang > np.deg2rad(45.0):
+        R_hip_base = rodrigues_single(hip_rv * (np.deg2rad(45.0) / hip_ang))
 
     # Exact subject thigh (L1) and shin (L2) lengths from calibrated SMPL cache
     bo = cache.bone_offsets
