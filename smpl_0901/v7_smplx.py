@@ -335,11 +335,19 @@ class V7SmplXPreview:
 
 def _atomic_write_json(path: Path, data: dict) -> None:
     tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
-    tmp.write_text(json.dumps(data, separators=(",", ":")), encoding="utf-8")
+    payload = json.dumps(data, separators=(",", ":"))
+    tmp.write_text(payload, encoding="utf-8")
+    for _ in range(15):
+        try:
+            tmp.replace(path)
+            return
+        except PermissionError:
+            time.sleep(0.004)
     try:
-        tmp.replace(path)
+        path.write_text(payload, encoding="utf-8")
     except PermissionError:
-        path.write_text(tmp.read_text(encoding="utf-8"), encoding="utf-8")
+        pass
+    finally:
         tmp.unlink(missing_ok=True)
 
 
