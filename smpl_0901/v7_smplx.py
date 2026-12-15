@@ -17,6 +17,7 @@ import multiprocessing as mp
 import os
 from pathlib import Path
 import queue
+import struct
 import sys
 import time
 
@@ -333,10 +334,9 @@ class V7SmplXPreview:
 # Zero-GIL Multiprocessing Background Preview Writer
 # ---------------------------------------------------------------------------
 
-def _atomic_write_json(path: Path, data: dict) -> None:
+def _atomic_write_bytes(path: Path, payload: bytes) -> None:
     tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
-    payload = json.dumps(data, separators=(",", ":"))
-    tmp.write_text(payload, encoding="utf-8")
+    tmp.write_bytes(payload)
     for _ in range(15):
         try:
             tmp.replace(path)
@@ -344,11 +344,30 @@ def _atomic_write_json(path: Path, data: dict) -> None:
         except PermissionError:
             time.sleep(0.004)
     try:
-        path.write_text(payload, encoding="utf-8")
+        path.write_bytes(payload)
     except PermissionError:
         pass
     finally:
         tmp.unlink(missing_ok=True)
+
+
+def _atomic_write_json(path: Path, data: dict) -> None:
+    payload = json.dumps(data, separators=(",", ":")).encode("utf-8")
+    _atomic_write_bytes(path, payload)
+
+
+SMX_BINARY_MAGIC = b"SMX1"
+
+
+def encode_smplx_binary(meta: dict, vertices: np.ndarray) -> bytes:
+    """Pack SMPL-X metadata + raw little-endian float32[V,3] vertices (~126 KB)."""
+    verts = np.ascontiguousarray(vertices, dtype="<f4")
+    meta_out = dict(meta)
+    meta_out["vertex_count"] = int(verts.shape[0])
+    meta_bytes = json.dumps(meta_out, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    pad = (-len(meta_bytes)) & 3
+    header = struct.pack("<4sI", SMX_BINARY_MAGIC, len(meta_bytes))
+    return header + meta_bytes + (b"\x00" * pad) + verts.tobytes()
 
 
 def _mesh_worker_main(cfg: dict, in_q: mp.Queue) -> None:
@@ -410,7 +429,43 @@ def _mesh_worker_main(cfg: dict, in_q: mp.Queue) -> None:
         else None
     )
 
+    smplx_topo_path = (
+        smplx_mesh_path.with_name(smplx_mesh_path.stem + ".topo.json")
+        if smplx_mesh_path is not None
+        else None
+    )
+    smplx_bin_path = (
+        smplx_mesh_path.with_suffix(".bin")
+        if smplx_mesh_path is not None
+        else None
+    )
+    smplx_topo_id = (
+        f"{cfg['smplx_topology']}:{len(smplx_vidx)}:{len(smplx_faces_list)}"
+        if (smplx_faces_list is not None and smplx_vidx is not None)
+        else None
+    )
+    if (
+        smplx_topo_path is not None
+        and smplx_faces_list is not None
+        and smplx_fj_list is not None
+    ):
+        _atomic_write_json(
+            smplx_topo_path,
+            {
+                "schema": "smpl-0901.smplx-topology/v1",
+                "topo_id": smplx_topo_id,
+                "vertex_count": int(len(smplx_vidx)),
+                "face_count": int(len(smplx_faces_list)),
+                "surface_retarget": cfg["surface_retarget"],
+                "mesh_topology": cfg["smplx_topology"],
+                "faces": smplx_faces_list,
+                "face_joint": smplx_fj_list,
+            },
+        )
+
     last_ts = 0.0
+    last_smpl_json_ts = 0.0
+    last_smplx_json_ts = 0.0
     while True:
         if parent_pid is not None and os.getppid() != parent_pid:
             break
@@ -452,7 +507,12 @@ def _mesh_worker_main(cfg: dict, in_q: mp.Queue) -> None:
             body_cpu = torch.tensor(msg["body"][None], dtype=torch.float32, device=cpu)
             trans = msg["translation"]
 
-            if smpl_cpu is not None and smpl_mesh_path is not None and smpl_faces_list is not None:
+            if (
+                smpl_cpu is not None
+                and smpl_mesh_path is not None
+                and smpl_faces_list is not None
+                and (now - last_smpl_json_ts >= 0.5)
+            ):
                 with torch.no_grad():
                     out = smpl_cpu(
                         betas=betas_cpu,
@@ -475,6 +535,7 @@ def _mesh_worker_main(cfg: dict, in_q: mp.Queue) -> None:
                     "face_joint": smpl_fj_list,
                 }
                 _atomic_write_json(smpl_mesh_path, rec)
+                last_smpl_json_ts = now
 
             if smplx_cpu is not None and smplx_mesh_path is not None and smplx_faces_list is not None:
                 smplx = smplx_cpu.forward(
@@ -489,8 +550,10 @@ def _mesh_worker_main(cfg: dict, in_q: mp.Queue) -> None:
                     target_body25=msg.get("target_body25"),
                 )
                 pvx = smplx.vertices[0].numpy()[smplx_vidx]
-                recx = {
-                    "schema": "smpl-0901.smplx-preview/v1",
+                retargeted_22 = np.round(smplx.joints[0, :22].numpy(), 4).tolist()
+                meta_x = {
+                    "schema": "smpl-0901.smplx-frame/v1",
+                    "topo_id": smplx_topo_id,
                     "frame": msg["frame"],
                     "timestamp_ns": msg["timestamp_ns"],
                     "accepted": msg["accepted"],
@@ -502,12 +565,31 @@ def _mesh_worker_main(cfg: dict, in_q: mp.Queue) -> None:
                     "right_hand_valid": smplx.right_valid,
                     "surface_retarget": cfg["surface_retarget"],
                     "mesh_topology": cfg["smplx_topology"],
-                    "retargeted_smpl22": np.round(smplx.joints[0, :22].numpy(), 4).tolist(),
-                    "vertices": np.round(pvx, 4).tolist(),
-                    "faces": smplx_faces_list,
-                    "face_joint": smplx_fj_list,
+                    "retargeted_smpl22": retargeted_22,
                 }
-                _atomic_write_json(smplx_mesh_path, recx)
+                if smplx_bin_path is not None:
+                    _atomic_write_bytes(smplx_bin_path, encode_smplx_binary(meta_x, pvx))
+                if last_smplx_json_ts == 0.0 or (now - last_smplx_json_ts >= 1.5):
+                    recx = {
+                        "schema": "smpl-0901.smplx-preview/v1",
+                        "frame": msg["frame"],
+                        "timestamp_ns": msg["timestamp_ns"],
+                        "accepted": msg["accepted"],
+                        "units": "m",
+                        "coordinate_frame": "smpl_axes_pelvis_relative",
+                        "fit_profile": cfg["fit_profile"],
+                        "source_vertex_count": int(smplx.vertices.shape[1]),
+                        "left_hand_valid": smplx.left_valid,
+                        "right_hand_valid": smplx.right_valid,
+                        "surface_retarget": cfg["surface_retarget"],
+                        "mesh_topology": cfg["smplx_topology"],
+                        "retargeted_smpl22": retargeted_22,
+                        "vertices": np.round(pvx, 4).tolist(),
+                        "faces": smplx_faces_list,
+                        "face_joint": smplx_fj_list,
+                    }
+                    _atomic_write_json(smplx_mesh_path, recx)
+                    last_smplx_json_ts = now
 
             last_ts = time.perf_counter()
         except Exception as exc:
